@@ -207,8 +207,10 @@ pub const Geometry = struct {
             const rs = @sin(self.rotation);
             const px = p[0];
             const py = p[1];
-            p[0] = rc * px - rs * py;
-            p[1] = rs * px + rc * py;
+            // GLSL fills a mat2 column by column, so the shader's
+            // `mat2(rc, -rs, rs, rc) * p` is this, not its transpose.
+            p[0] = rc * px + rs * py;
+            p[1] = rc * py - rs * px;
         }
 
         // Parallelogram + trapezoid (yoke asymmetry).
@@ -409,7 +411,8 @@ test "rotation reads both axes before writing either" {
     // it in place, so the y term reads an already-rotated x and comes out
     // scaled by an extra cos(theta). Rotating a point on the +x axis is the
     // cheapest case that exposes it -- the answer is exactly
-    // (cos t, sin t) * r, with no cross-contamination.
+    // (cos t, -sin t) * r, with no cross-contamination. The sign matches the
+    // shader, whose mat2 is column-major.
     const t: f64 = 0.05;
     const r: f64 = 0.2;
     const g: Geometry = .{ .rotation = t };
@@ -420,7 +423,7 @@ test "rotation reads both axes before writing either" {
     const y = (uv[1] - 0.5) * 2.0;
 
     try std.testing.expectApproxEqAbs(@cos(t) * r, x, 1e-12);
-    try std.testing.expectApproxEqAbs(@sin(t) * r, y, 1e-12);
+    try std.testing.expectApproxEqAbs(-@sin(t) * r, y, 1e-12);
 }
 
 test "rotation preserves length" {
