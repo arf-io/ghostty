@@ -209,8 +209,18 @@ pub fn initShaders(
             mtl.MTLPixelFormat.bgra8unorm_srgb
         else
             mtl.MTLPixelFormat.bgra8unorm,
+        // All post pipelines except the final present pass render into
+        // the feedback history/scratch textures, which use this format
+        // (see historyTextureOptions); the pipeline attachment format
+        // must match the texture or Metal silently renders garbage.
+        history_pixel_format,
     );
 }
+
+/// Pixel format for custom-shader feedback history textures. Must be
+/// used both for the textures (historyTextureOptions) and for the
+/// attachment format of every post pipeline that renders into them.
+const history_pixel_format: mtl.MTLPixelFormat = .rgba16float;
 
 /// Get the current size of the runtime surface.
 pub fn surfaceSize(self: *const Metal) !struct { width: u32, height: u32 } {
@@ -304,6 +314,25 @@ pub inline fn textureOptions(self: Metal) Texture.Options {
             // are chained) and render target (for the final output) usage.
             // Disabling either of these will lead to metal validation
             // errors in Xcode.
+            .shader_read = true,
+            .render_target = true,
+        },
+    };
+}
+
+/// Returns the options to use when constructing custom-shader feedback
+/// history textures (and the scratch target they swap with). Half-float
+/// linear format: feedback values must survive round trips without sRGB
+/// quantization (see the OpenGL counterpart for details).
+pub inline fn historyTextureOptions(self: Metal) Texture.Options {
+    return .{
+        .device = self.device,
+        .pixel_format = history_pixel_format,
+        .resource_options = .{
+            .cpu_cache_mode = .write_combined,
+            .storage_mode = self.default_storage_mode,
+        },
+        .usage = .{
             .shader_read = true,
             .render_target = true,
         },

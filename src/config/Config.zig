@@ -3027,6 +3027,30 @@ keybind: Keybinds = .{},
 /// This can be changed at runtime and will affect all open terminals.
 @"custom-shader-animation": CustomShaderAnimation = .true,
 
+/// If `true` (default), mouse positions are mapped through the geometry of
+/// a CRT simulation shader before being resolved to a grid cell.
+///
+/// A CRT shader is a post-process: it resamples the terminal image through
+/// a virtual tube, so the cell drawn under a given screen pixel is not the
+/// cell the terminal believes is there. On a curved tube the mismatch is
+/// worst in the corners, where selecting text or hitting a mouse-reporting
+/// target becomes guesswork. With this enabled the pointer is put through
+/// the same mapping as the image, so clicks land on the cell you see.
+///
+/// The geometry is read from the `CRT_*` defines that the shader generator
+/// injects into the shader source, so it follows whatever tube preset is
+/// loaded with no separate configuration. Shaders without those defines --
+/// which is every ordinary Shadertoy shader -- are unaffected, and this
+/// option then does nothing.
+///
+/// Only the settled geometry is applied. Animated terms (power-on raster
+/// growth, degauss shimmy, sync-settle skew, and the high-voltage sag that
+/// tracks picture brightness) are deliberately ignored: a pointer that
+/// chased the picture would be worse than one that ignores the motion.
+///
+/// This can be changed at runtime and will affect all open terminals.
+@"custom-shader-pointer-warp": bool = true,
+
 /// Bell features to enable if bell support is available in your runtime. Not
 /// all features are available on all runtimes. The format of this is a list of
 /// features to enable separated by commas. If you prefix a feature with `no-`

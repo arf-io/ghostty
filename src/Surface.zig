@@ -25,6 +25,7 @@ const oni = @import("oniguruma");
 const crash = @import("crash/main.zig");
 const unicode = @import("unicode/main.zig");
 const rendererpkg = @import("renderer.zig");
+const crt_geometry = @import("renderer/crt_geometry.zig");
 const termio = @import("termio.zig");
 const font = @import("font/main.zig");
 const Command = @import("Command.zig");
@@ -336,6 +337,11 @@ const DerivedConfig = struct {
     notify_on_command_finish_action: configpkg.Config.NotifyOnCommandFinishAction,
     notify_on_command_finish_after: Duration,
     key_remaps: input.KeyRemapSet,
+    /// Geometry of the CRT simulation the custom shaders implement, used to
+    /// put the pointer through the same warp as the image. `identity` when
+    /// the feature is off or the shaders aren't a CRT sim, in which case
+    /// pointer mapping is a no-op.
+    crt_pointer_warp: crt_geometry.Geometry,
 
     const Link = struct {
         regex: oni.Regex,
@@ -396,6 +402,10 @@ const DerivedConfig = struct {
             .selection_clear_on_copy = config.@"selection-clear-on-copy",
             .selection_clear_on_typing = config.@"selection-clear-on-typing",
             .selection_word_chars = try alloc.dupe(u21, config.@"selection-word-chars".codepoints),
+            .crt_pointer_warp = if (config.@"custom-shader-pointer-warp")
+                crt_geometry.fromShaderPaths(alloc, config.@"custom-shader")
+            else
+                .identity,
             .vt_kam_allowed = config.@"vt-kam-allowed",
             .wait_after_command = config.@"wait-after-command",
             .window_padding_top = config.@"window-padding-y".top_left,
@@ -5065,8 +5075,19 @@ pub fn colorSchemeCallback(self: *Surface, scheme: apprt.ColorScheme) !void {
 }
 
 pub fn posToViewport(self: Surface, xpos: f64, ypos: f64) terminal.point.Coordinate {
+    // If a CRT shader is warping the image, warp the pointer the same way
+    // so it lands on the cell that is actually drawn under it. This is a
+    // no-op for an identity geometry, which is the case for every shader
+    // that isn't a CRT sim and whenever the feature is disabled.
+    const pos = self.config.crt_pointer_warp.mapSurfacePos(
+        xpos,
+        ypos,
+        @floatFromInt(self.size.screen.width),
+        @floatFromInt(self.size.screen.height),
+    );
+
     // Get our grid cell
-    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = xpos, .y = ypos } };
+    const coord: rendererpkg.Coordinate = .{ .surface = .{ .x = pos.x, .y = pos.y } };
     const grid = coord.convert(.grid, self.size).grid;
     return .{ .x = grid.x, .y = grid.y };
 }

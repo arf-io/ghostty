@@ -216,6 +216,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         /// Whether or not we have custom shaders.
         has_custom_shaders: bool = false,
 
+        /// Custom shader feedback history (iChannel1) textures.
+        /// Exactly ONE of these exists per renderer — it is owned
+        /// here, NOT duplicated per swap-chain frame — so that all
+        /// in-flight frames share the same history chain. See the
+        /// `FeedbackState` doc comment for why this is required for
+        /// correctness and why sharing is safe without CPU fencing.
+        /// Non-null exactly while custom shaders are active.
+        custom_shader_feedback: ?FeedbackState = null,
+
         /// Our shader pipelines.
         shaders: Shaders,
 
@@ -432,11 +441,13 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
         };
 
         /// State relevant to our custom shaders if we have any.
+        ///
+        /// This is per swap-chain frame (it holds CPU-written
+        /// uniforms). The feedback history textures deliberately do
+        /// NOT live here — they are renderer-level, see FeedbackState.
         const CustomShaderState = struct {
-            /// When we have a custom shader state, we maintain a front
-            /// and back texture which we use as a swap chain to render
-            /// between when multiple custom shaders are defined.
-            front_texture: Texture,
+            /// The terminal is rendered into this texture when custom
+            /// shaders are active; it is iChannel0 of the first pass.
             back_texture: Texture,
 
             /// Shadertoy uses a sampler for accessing the various channel
@@ -447,34 +458,20 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             /// explicit sampler.
             ///
             /// Samplers are immutable and describe sampling properties so
-            /// we can share the sampler across front/back textures (although
-            /// we only need it for the source texture at a time, we don't
-            /// need to "swap" it).
+            /// we can share the sampler across all channel textures.
             sampler: Sampler,
 
             uniforms: UniformBuffer,
 
             const UniformBuffer = Buffer(shadertoy.Uniforms);
 
-            /// Swap the front and back textures.
-            pub fn swap(self: *CustomShaderState) void {
-                std.mem.swap(Texture, &self.front_texture, &self.back_texture);
-            }
-
             pub fn init(api: GraphicsAPI) !CustomShaderState {
                 // Create a GPU buffer to hold our uniforms.
                 var uniforms = try UniformBuffer.init(api.uniformBufferOptions(), 1);
                 errdefer uniforms.deinit();
 
-                // Initialize the front and back textures at 1x1 px, this
-                // is slightly wasteful but it's only done once so whatever.
-                const front_texture = try Texture.init(
-                    api.textureOptions(),
-                    1,
-                    1,
-                    null,
-                );
-                errdefer front_texture.deinit();
+                // Initialize the back texture at 1x1 px, this is
+                // slightly wasteful but it's only done once so whatever.
                 const back_texture = try Texture.init(
                     api.textureOptions(),
                     1,
@@ -487,7 +484,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 errdefer sampler.deinit();
 
                 return .{
-                    .front_texture = front_texture,
                     .back_texture = back_texture,
                     .sampler = sampler,
                     .uniforms = uniforms,
@@ -495,7 +491,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             }
 
             pub fn deinit(self: *CustomShaderState) void {
-                self.front_texture.deinit();
                 self.back_texture.deinit();
                 self.sampler.deinit();
                 self.uniforms.deinit();
@@ -507,13 +502,6 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 width: usize,
                 height: usize,
             ) !void {
-                const front_texture = try Texture.init(
-                    api.textureOptions(),
-                    @intCast(width),
-                    @intCast(height),
-                    null,
-                );
-                errdefer front_texture.deinit();
                 const back_texture = try Texture.init(
                     api.textureOptions(),
                     @intCast(width),
@@ -522,11 +510,163 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 );
                 errdefer back_texture.deinit();
 
-                self.front_texture.deinit();
                 self.back_texture.deinit();
-
-                self.front_texture = front_texture;
                 self.back_texture = back_texture;
+
+                // The renderer-level feedback history (and its scratch
+                // target) is lazily recreated at the new size by
+                // ensureHistories on the next frame; persistence content
+                // cannot survive a resize since the texel grid changed.
+            }
+        };
+
+        /// Custom shader feedback history (iChannel1) state.
+        ///
+        /// Exactly ONE of these exists per renderer, owned by `Self`
+        /// and shared by every in-flight frame of the swap chain. It
+        /// must NOT be duplicated per FrameState: feedback semantics
+        /// require pass i of frame N+1 to read pass i's output from
+        /// frame N. With per-frame copies on a swap chain deeper than
+        /// one frame (Metal is 3 deep, `swap_chain_count`), each slot
+        /// would accumulate an independent history and shaders would
+        /// see only every 3rd frame — phosphor decay would run at 1/3
+        /// speed and shader-side state machines would glitch. OpenGL's
+        /// swap chain is 1 deep, so hoisting this out of FrameState is
+        /// behavior-preserving there.
+        ///
+        /// Sharing one set across in-flight frames is safe without any
+        /// CPU-side fencing:
+        ///
+        ///   - These textures are only ever written and read by the
+        ///     GPU. Metal command buffers submitted to a single
+        ///     MTLCommandQueue execute in submission order (and GL
+        ///     commands in issue order), so the pass in frame N+1 that
+        ///     reads a history texture is ordered after the pass in
+        ///     frame N that wrote it. The swap chain's triple buffering
+        ///     exists to protect CPU-written resources (uniform / cell
+        ///     buffers) from being overwritten while the GPU still
+        ///     reads them — those remain per-frame in FrameState;
+        ///     nothing here is written by the CPU after creation.
+        ///   - The CPU-side texture rotation (the std.mem.swap in
+        ///     drawFrame) only relabels which texture handle gets
+        ///     encoded for the NEXT frame; it runs on the single
+        ///     renderer thread, never concurrently.
+        ///   - When a texture is replaced or destroyed (resize, pass
+        ///     count change, shaders disabled) an older in-flight frame
+        ///     may still reference it on the GPU. That is safe: Metal
+        ///     command buffers retain their referenced resources until
+        ///     completion, and GL defers actual deletion of texture
+        ///     storage until issued commands using it complete.
+        const FeedbackState = struct {
+            /// Scratch render target for custom shader passes. After each
+            /// pass this texture is swapped with that pass's history
+            /// texture, so the fresh output becomes the retained history
+            /// and the old history becomes the next scratch target. Uses
+            /// the history (half-float linear) format since it rotates
+            /// through the history slots.
+            front_texture: Texture,
+
+            /// Per-pass feedback history. histories[i] holds pass i's
+            /// output from the previous frame and is bound as iChannel1
+            /// for pass i. Slots are created lazily (zero-initialized so
+            /// the first frame reads black) and retained across custom
+            /// shader hot reloads so persistence effects survive config
+            /// changes.
+            histories: [max_histories]?Texture = @splat(null),
+
+            /// Size the history slots were created at. When this differs
+            /// from the requested size the slots are recreated (blank).
+            history_width: usize = 0,
+            history_height: usize = 0,
+
+            /// Maximum number of chained custom shaders that receive a
+            /// feedback history texture. Chains longer than this fail at
+            /// shader init.
+            pub const max_histories = 16;
+
+            pub fn init(api: GraphicsAPI) !FeedbackState {
+                // Initialize the scratch target at 1x1 px; it is
+                // recreated at the real size by ensureHistories before
+                // it is ever used as a render target.
+                const front_texture = try Texture.init(
+                    api.historyTextureOptions(),
+                    1,
+                    1,
+                    null,
+                );
+                errdefer front_texture.deinit();
+
+                return .{ .front_texture = front_texture };
+            }
+
+            pub fn deinit(self: *FeedbackState) void {
+                self.front_texture.deinit();
+                for (&self.histories) |*slot| if (slot.*) |t| {
+                    t.deinit();
+                    slot.* = null;
+                };
+            }
+
+            /// Ensure history slots 0..count exist at the given size and
+            /// any beyond count are destroyed. Newly created slots are
+            /// zero-filled so shaders read black (no stale VRAM garbage)
+            /// on their first frame. Existing correctly-sized slots keep
+            /// their contents (this is what preserves persistence across
+            /// shader hot reloads).
+            pub fn ensureHistories(
+                self: *FeedbackState,
+                api: GraphicsAPI,
+                alloc: Allocator,
+                count: usize,
+                width: usize,
+                height: usize,
+            ) !void {
+                assert(count <= max_histories);
+
+                const size_changed =
+                    self.history_width != width or
+                    self.history_height != height;
+
+                // The scratch target rotates through the history slots,
+                // so it must be resized alongside them.
+                if (size_changed) {
+                    const front_texture = try Texture.init(
+                        api.historyTextureOptions(),
+                        @intCast(width),
+                        @intCast(height),
+                        null,
+                    );
+                    self.front_texture.deinit();
+                    self.front_texture = front_texture;
+                    self.history_width = width;
+                    self.history_height = height;
+                }
+
+                for (&self.histories, 0..) |*slot, i| {
+                    const want = i < count;
+                    if (want and slot.* != null and !size_changed) continue;
+                    if (slot.*) |t| {
+                        t.deinit();
+                        slot.* = null;
+                    }
+                    if (!want) continue;
+
+                    // Zero-initialize: GL/Metal texture contents are
+                    // undefined on creation, and feedback must start
+                    // from black, not stale memory. Sized for the
+                    // largest per-pixel footprint across backends
+                    // (Metal rgba16float uploads 8 bytes/px; GL reads
+                    // only the 4 bytes/px its transfer format needs).
+                    const zero = try alloc.alloc(u8, width * height * 8);
+                    defer alloc.free(zero);
+                    @memset(zero, 0);
+                    slot.* = try Texture.init(
+                        api.historyTextureOptions(),
+                        @intCast(width),
+                        @intCast(height),
+                        zero,
+                    );
+                }
             }
         };
 
@@ -671,6 +811,15 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             );
             errdefer swap_chain.deinit();
 
+            // Custom shader feedback history: a single renderer-level
+            // set shared by all in-flight frames (see FeedbackState).
+            var custom_shader_feedback: ?FeedbackState =
+                if (has_custom_shaders)
+                    try FeedbackState.init(api)
+                else
+                    null;
+            errdefer if (custom_shader_feedback) |*feedback| feedback.deinit();
+
             // Create the font shaper.
             var font_shaper = try font.Shaper.init(alloc, .{
                 .features = options.config.font_features.items,
@@ -783,6 +932,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // Graphics API stuff
                 .api = api,
                 .swap_chain = swap_chain,
+                .custom_shader_feedback = custom_shader_feedback,
                 .display_link = display_link,
             };
 
@@ -803,6 +953,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             if (self.search_selected_match) |*m| m.arena.deinit();
             if (self.search_matches) |*m| m.arena.deinit();
             self.swap_chain.deinit();
+
+            // The swap chain deinit above waits for all in-flight
+            // draws, so no GPU work references the shared feedback
+            // textures anymore and we can destroy them.
+            if (self.custom_shader_feedback) |*feedback| {
+                feedback.deinit();
+                self.custom_shader_feedback = null;
+            }
 
             if (DisplayLink != void) {
                 if (self.display_link) |display_link| {
@@ -839,7 +997,7 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             const arena_alloc = arena.allocator();
 
             // Load our custom shaders
-            const custom_shaders: []const [:0]const u8 = shadertoy.loadFromFiles(
+            const user_shaders: []const [:0]const u8 = shadertoy.loadFromFiles(
                 arena_alloc,
                 self.config.custom_shaders,
                 GraphicsAPI.custom_shader_target,
@@ -848,7 +1006,32 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 break :err &.{};
             };
 
-            const has_custom_shaders = custom_shaders.len > 0;
+            const has_custom_shaders = user_shaders.len > 0;
+
+            if (user_shaders.len > FeedbackState.max_histories) {
+                log.err(
+                    "too many custom shaders (max {d}), ignoring all",
+                    .{FeedbackState.max_histories},
+                );
+                return error.TooManyCustomShaders;
+            }
+
+            // When custom shaders are active, every user pass renders to
+            // an offscreen texture that is retained as its feedback
+            // history (iChannel1) for the next frame. The internal
+            // present shader is appended to copy the final pass's output
+            // to the frame target.
+            const custom_shaders: []const [:0]const u8 = shaders: {
+                if (!has_custom_shaders) break :shaders user_shaders;
+                var list: std.ArrayList([:0]const u8) = .empty;
+                try list.appendSlice(arena_alloc, user_shaders);
+                try list.append(arena_alloc, try shadertoy.loadFromSource(
+                    arena_alloc,
+                    shadertoy.present_shader_source,
+                    GraphicsAPI.custom_shader_target,
+                ));
+                break :shaders list.items;
+            };
 
             var shaders = try self.api.initShaders(
                 self.alloc,
@@ -981,6 +1164,17 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             // can't be double-freed or used in draw calls.
             self.swap_chain.deinit();
             self.shaders.deinit(self.alloc);
+
+            // The GPU context that owns the feedback history textures
+            // is going away, so destroy them too (the swap chain deinit
+            // above waited for in-flight draws). They are lazily
+            // recreated (blank) by drawFrame after the next realize —
+            // the same restart-from-black the per-frame histories had
+            // here before they were hoisted to renderer level.
+            if (self.custom_shader_feedback) |*feedback| {
+                feedback.deinit();
+                self.custom_shader_feedback = null;
+            }
         }
 
         fn displayLinkCallback(
@@ -1505,8 +1699,9 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
             assert(!self.shaders.defunct);
 
             // If we have custom shaders, make sure we have the
-            // custom shader state in our frame state, otherwise
-            // if we have a state but don't need it we remove it.
+            // custom shader state in our frame state and the shared
+            // renderer-level feedback state, otherwise if we have
+            // them but don't need them we remove them.
             if (self.has_custom_shaders) {
                 if (frame.custom_shader_state == null) {
                     frame.custom_shader_state = try .init(self.api);
@@ -1516,9 +1711,21 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                         surface_size.height,
                     );
                 }
-            } else if (frame.custom_shader_state) |*state| {
-                state.deinit();
-                frame.custom_shader_state = null;
+                if (self.custom_shader_feedback == null) {
+                    self.custom_shader_feedback = try .init(self.api);
+                }
+            } else {
+                if (frame.custom_shader_state) |*state| {
+                    state.deinit();
+                    frame.custom_shader_state = null;
+                }
+                if (self.custom_shader_feedback) |*feedback| {
+                    // Older in-flight frames may still reference these
+                    // textures on the GPU; releasing them here is safe
+                    // (see FeedbackState).
+                    feedback.deinit();
+                    self.custom_shader_feedback = null;
+                }
             }
 
             // If our stored size doesn't match the
@@ -1694,29 +1901,88 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 // Sync our uniforms.
                 try state.uniforms.sync(&.{self.custom_shader_uniforms});
 
-                for (self.shaders.post_pipelines, 0..) |pipeline, i| {
-                    defer state.swap();
+                // The feedback history is renderer-level — one set
+                // shared by every in-flight frame (see FeedbackState).
+                // It is guaranteed non-null here: it is created above
+                // whenever custom shaders are active. GPU passes from
+                // consecutive frames that write then read these
+                // textures are ordered by command submission order, so
+                // no CPU-side synchronization is needed.
+                const feedback = &self.custom_shader_feedback.?;
 
-                    var pass = frame_ctx.renderPass(&.{.{
-                        .target = if (i < self.shaders.post_pipelines.len - 1)
-                            .{ .texture = state.front_texture }
-                        else
-                            .{ .target = frame.target },
-                        .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
-                    }});
-                    defer pass.complete();
+                // The last pipeline is always the internal present pass
+                // appended by initShaders; everything before it is a
+                // user shader that gets a feedback history texture.
+                const pipelines = self.shaders.post_pipelines;
+                assert(pipelines.len >= 2);
+                const n_user = pipelines.len - 1;
 
-                    pass.step(.{
-                        .pipeline = pipeline,
-                        .uniforms = state.uniforms.buffer,
-                        .textures = &.{state.back_texture},
-                        .samplers = &.{state.sampler},
-                        .draw = .{
-                            .type = .triangle,
-                            .vertex_count = 3,
-                        },
-                    });
+                try feedback.ensureHistories(
+                    self.api,
+                    self.alloc,
+                    n_user,
+                    self.size.screen.width,
+                    self.size.screen.height,
+                );
+
+                // Chain input: the terminal texture for the first pass,
+                // then each pass's fresh output for the next.
+                var chain_in: Texture = state.back_texture;
+                for (pipelines[0..n_user], 0..) |pipeline, i| {
+                    {
+                        var pass = frame_ctx.renderPass(&.{.{
+                            .target = .{ .texture = feedback.front_texture },
+                            .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
+                        }});
+                        defer pass.complete();
+
+                        pass.step(.{
+                            .pipeline = pipeline,
+                            .uniforms = state.uniforms.buffer,
+                            .textures = &.{
+                                chain_in,
+                                feedback.histories[i].?,
+                            },
+                            .samplers = &.{
+                                state.sampler,
+                                state.sampler,
+                            },
+                            .draw = .{
+                                .type = .triangle,
+                                .vertex_count = 3,
+                            },
+                        });
+                    }
+
+                    // Retain this pass's output as its feedback history
+                    // for the next frame; the old history becomes the
+                    // new scratch target (its contents were already
+                    // consumed as iChannel1 above).
+                    std.mem.swap(
+                        Texture,
+                        &feedback.front_texture,
+                        &feedback.histories[i].?,
+                    );
+                    chain_in = feedback.histories[i].?;
                 }
+
+                // Present the final pass's output to the frame target.
+                var pass = frame_ctx.renderPass(&.{.{
+                    .target = .{ .target = frame.target },
+                    .clear_color = .{ 0.0, 0.0, 0.0, 0.0 },
+                }});
+                defer pass.complete();
+
+                pass.step(.{
+                    .pipeline = pipelines[n_user],
+                    .uniforms = state.uniforms.buffer,
+                    .textures = &.{chain_in},
+                    .samplers = &.{state.sampler},
+                    .draw = .{
+                        .type = .triangle,
+                        .vertex_count = 3,
+                    },
+                });
             }
         }
 
@@ -2131,6 +2397,14 @@ pub fn Renderer(comptime GraphicsAPI: type) type {
                 1,
             };
             uniforms.channel_resolution[0] = .{
+                @floatFromInt(screen.width),
+                @floatFromInt(screen.height),
+                1,
+                0,
+            };
+            // iChannel1 is the per-pass feedback history texture, which
+            // is always window-sized.
+            uniforms.channel_resolution[1] = .{
                 @floatFromInt(screen.width),
                 @floatFromInt(screen.height),
                 1,

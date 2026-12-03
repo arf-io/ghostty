@@ -365,6 +365,25 @@ pub inline fn textureOptions(self: OpenGL) Texture.Options {
     };
 }
 
+/// Returns the options to use when constructing custom-shader feedback
+/// history textures (and the scratch target they swap with). These hold
+/// linear-light intermediate values across frames, so they use a half-float
+/// format: an sRGB8 roundtrip would quantize low-luminance feedback (e.g.
+/// phosphor decay tails) to nothing, and FRAMEBUFFER_SRGB must not encode
+/// on write (GL_RGBA16F is not an sRGB format, so it does not).
+pub inline fn historyTextureOptions(self: OpenGL) Texture.Options {
+    _ = self;
+    return .{
+        .format = .rgba,
+        .internal_format = .rgba16f,
+        .target = .@"2D",
+        .min_filter = .linear,
+        .mag_filter = .linear,
+        .wrap_s = .clamp_to_edge,
+        .wrap_t = .clamp_to_edge,
+    };
+}
+
 /// Returns the options to use when constructing samplers.
 pub inline fn samplerOptions(self: OpenGL) Sampler.Options {
     _ = self;
