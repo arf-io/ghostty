@@ -99,6 +99,26 @@ pub fn loadFromFile(
         );
     };
 
+    return try loadFromSource(alloc_gpa, src, target);
+}
+
+/// The internal present shader appended to the custom shader pipeline
+/// list so that the final user pass can render into its feedback history
+/// texture instead of the frame target. Compiled through the exact same
+/// pipeline as user shaders.
+pub const present_shader_source = @embedFile("shaders/shadertoy_present.glsl");
+
+/// Convert Shadertoy shader source to the target language ready to be
+/// used with renderers.
+pub fn loadFromSource(
+    alloc_gpa: Allocator,
+    src: []const u8,
+    target: Target,
+) ![:0]const u8 {
+    var arena = ArenaAllocator.init(alloc_gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
     // Convert to full GLSL
     const glsl: [:0]const u8 = glsl: {
         var stream: std.Io.Writer.Allocating = .init(alloc);
@@ -114,8 +134,7 @@ pub fn loadFromFile(
         defer errlog.deinit();
         spirvFromGlsl(&stream.writer, &errlog, glsl) catch |err| {
             if (errlog.info.len > 0 or errlog.debug.len > 0) {
-                log.warn("spirv error path={s} info={s} debug={s}", .{
-                    path,
+                log.warn("spirv error info={s} debug={s}", .{
                     errlog.info,
                     errlog.debug,
                 });
@@ -489,6 +508,63 @@ test "shadertoy to glsl" {
     // log.warn("glsl={s}", .{glsl});
 }
 
+test "shadertoy feedback iChannel1 to glsl" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    // A shader sampling the feedback history texture must compile
+    // through the full glslang -> SPIR-V -> GLSL pipeline, and the
+    // sampler must survive into the final GLSL.
+    const src = try testGlslZ(alloc, test_feedback);
+    defer alloc.free(src);
+
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try spirvFromGlsl(&buf.writer, null, src);
+
+    var spvlist: std.ArrayListAligned(u8, .of(u32)) = .empty;
+    defer spvlist.deinit(alloc);
+    try spvlist.appendSlice(alloc, buf.written());
+
+    const glsl = try glslFromSpv(alloc, spvlist.items);
+    defer alloc.free(glsl);
+
+    try testing.expect(std.mem.indexOf(u8, glsl, "iChannel1") != null);
+}
+
+test "shadertoy feedback iChannel1 to msl" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    const src = try testGlslZ(alloc, test_feedback);
+    defer alloc.free(src);
+
+    var buf: std.Io.Writer.Allocating = .init(alloc);
+    defer buf.deinit();
+    try spirvFromGlsl(&buf.writer, null, src);
+
+    var spvlist: std.ArrayListAligned(u8, .of(u32)) = .empty;
+    defer spvlist.deinit(alloc);
+    try spvlist.appendSlice(alloc, buf.written());
+
+    const msl = try mslFromSpv(alloc, spvlist.items);
+    defer alloc.free(msl);
+
+    try testing.expect(std.mem.indexOf(u8, msl, "iChannel1") != null);
+}
+
+test "internal present shader compiles for both targets" {
+    const testing = std.testing;
+    const alloc = testing.allocator;
+
+    inline for (.{ Target.glsl, Target.msl }) |target| {
+        const out = try loadFromSource(alloc, present_shader_source, target);
+        defer alloc.free(out);
+        try testing.expect(out.len > 0);
+    }
+}
+
 const test_crt = @embedFile("shaders/test_shadertoy_crt.glsl");
 const test_invalid = @embedFile("shaders/test_shadertoy_invalid.glsl");
 const test_focus = @embedFile("shaders/test_shadertoy_focus.glsl");
+const test_feedback = @embedFile("shaders/test_shadertoy_feedback.glsl");

@@ -83,6 +83,11 @@ pub const InternalFormat = enum(c_int) {
     srgb = c.GL_SRGB8,
     srgba = c.GL_SRGB8_ALPHA8,
 
+    // Half-float RGBA. Used for custom-shader feedback history textures,
+    // which store linear-light values and need more precision than 8-bit
+    // in the darks (phosphor decay tails).
+    rgba16f = c.GL_RGBA16F,
+
     rgba_compressed = c.GL_COMPRESSED_RGBA_BPTC_UNORM,
     srgba_compressed = c.GL_COMPRESSED_SRGB_ALPHA_BPTC_UNORM,
 

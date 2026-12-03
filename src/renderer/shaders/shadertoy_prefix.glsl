@@ -38,8 +38,13 @@ layout(binding = 1, std140) uniform Globals {
 
 layout(binding = 0) uniform sampler2D iChannel0;
 
+// Feedback history: this shader's own output from the previous frame.
+// RGBA16F (linear light). Zeroed on creation/resize, retained across
+// custom-shader hot reloads. Enables persistence effects (phosphor
+// decay, burn-in accumulation, motion trails).
+layout(binding = 1) uniform sampler2D iChannel1;
+
 // These are unused currently by Ghostty:
-// layout(binding = 1) uniform sampler2D iChannel1;
 // layout(binding = 2) uniform sampler2D iChannel2;
 // layout(binding = 3) uniform sampler2D iChannel3;
 

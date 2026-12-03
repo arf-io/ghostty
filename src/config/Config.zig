@@ -3160,10 +3160,16 @@ keybind: Keybinds = .{},
 ///
 ///  * `float iChannelTime[4]` - Current time for video or sound input. (N/A)
 ///
+///  * `sampler2D iChannel1` - Feedback texture.
+///
+///    This shader's own output from the previous frame, in linear color with
+///    half-float precision. It is black on the first frame, after a resize
+///    and after the surface has been hidden. It is kept when shaders reload.
+///
 ///  * `vec3 iChannelResolution[4]` - Resolutions of the 4 input samplers.
 ///
-///    Currently only `iChannel0` exists, and `iChannelResolution[0]` is
-///    identical to `iResolution`.
+///    `iChannel0` and `iChannel1` exist, and both resolutions are identical
+///    to `iResolution`.
 ///
 ///  * `vec4 iMouse` - Mouse input info. (NOT CURRENTLY SUPPORTED)
 ///

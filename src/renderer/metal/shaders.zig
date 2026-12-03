@@ -7,6 +7,7 @@ const global = @import("../../global.zig");
 
 const mtl = @import("api.zig");
 const Pipeline = @import("Pipeline.zig");
+const postPipelinePixelFormat = @import("post_pipeline_format.zig").select;
 
 const log = std.log.scoped(.metal);
 
@@ -122,6 +123,7 @@ pub const Shaders = struct {
         device: objc.Object,
         post_shaders: []const [:0]const u8,
         pixel_format: mtl.MTLPixelFormat,
+        post_intermediate_format: mtl.MTLPixelFormat,
     ) !Shaders {
         const library = try initLibrary(device);
         errdefer library.msgSend(void, objc.sel("release"), .{});
@@ -151,6 +153,7 @@ pub const Shaders = struct {
             library,
             post_shaders,
             pixel_format,
+            post_intermediate_format,
         ) catch |err| err: {
             // If an error happens while building postprocess shaders we
             // want to just not use any postprocess shaders since we don't
@@ -368,6 +371,7 @@ fn initPostPipelines(
     library: objc.Object,
     shaders: []const [:0]const u8,
     pixel_format: mtl.MTLPixelFormat,
+    intermediate_format: mtl.MTLPixelFormat,
 ) ![]const Pipeline {
     // If we have no shaders, do nothing.
     if (shaders.len == 0) return &.{};
@@ -386,12 +390,23 @@ fn initPostPipelines(
 
     // Build each shader. Note we don't use "0.." to build our index
     // because we need to keep track of our length to clean up above.
+    //
+    // Every pipeline except the last renders into an offscreen feedback
+    // texture (see historyTextureOptions), so its attachment format must
+    // match that texture, not the drawable. Only the final (internal
+    // present) pipeline targets the drawable's pixel format. A mismatch
+    // here is undefined behavior in Metal and silently renders garbage.
     for (shaders) |source| {
         pipelines[i] = try initPostPipeline(
             device,
             library,
             source,
-            pixel_format,
+            postPipelinePixelFormat(
+                i,
+                shaders.len,
+                pixel_format,
+                intermediate_format,
+            ),
         );
         i += 1;
     }
@@ -406,6 +421,20 @@ fn initPostPipeline(
     data: [:0]const u8,
     pixel_format: mtl.MTLPixelFormat,
 ) !Pipeline {
+    // Metal defaults to fast math for source-compiled libraries. Custom
+    // shaders are also supported by the OpenGL renderer, where the same GLSL
+    // is the behavioral reference. Disable reassociation and relaxed IEEE
+    // behavior here so feedback decay, threshold crossings, and sparse
+    // optical kernels do not drift or shimmer differently on Metal.
+    const compile_options = options: {
+        const Class = objc.getClass("MTLCompileOptions").?;
+        const id_alloc = Class.msgSend(objc.Object, objc.sel("alloc"), .{});
+        const id_init = id_alloc.msgSend(objc.Object, objc.sel("init"), .{});
+        break :options id_init;
+    };
+    defer compile_options.release();
+    compile_options.setProperty("fastMathEnabled", false);
+
     // Create our library which has the shader source
     const post_library = library: {
         const source = try macos.foundation.String.createWithBytes(
@@ -419,7 +448,7 @@ fn initPostPipeline(
         const post_library = device.msgSend(
             objc.Object,
             objc.sel("newLibraryWithSource:options:error:"),
-            .{ source, @as(?*anyopaque, null), &err },
+            .{ source, compile_options, &err },
         );
         try checkError(err);
         errdefer post_library.msgSend(void, objc.sel("release"), .{});
